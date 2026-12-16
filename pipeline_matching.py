@@ -245,6 +245,42 @@ def _generate_vis_plot(sample, vis_data, out_dir, target_h, target_w, match_mode
     plt.savefig(str(summary_path), dpi=150, bbox_inches='tight')
     plt.close()
 
+def _output_camera_parameter_and_warped_image(sample, vis_data, w2c_pred, out_dir, render_h, render_w):
+    """Save camera parameters and warped images."""
+    stem = os.path.splitext(sample['img_name'])[0]
+    out_dir_path = Path(out_dir) / "Scene"
+    os.makedirs(out_dir_path, exist_ok=True)
+
+    # {stem}.cam -> camera parameters
+    with open(out_dir_path / f"{stem}.cam", 'w') as f:
+        # Extrinsic: T (translation) and R (rotation)
+        f.write(f"{w2c_pred[0, 3]} {w2c_pred[1, 3]} {w2c_pred[2, 3]} ") # T
+        f.write(f"{w2c_pred[0, 0]} {w2c_pred[0, 1]} {w2c_pred[0, 2]} ")
+        f.write(f"{w2c_pred[1, 0]} {w2c_pred[1, 1]} {w2c_pred[1, 2]} ")
+        f.write(f"{w2c_pred[2, 0]} {w2c_pred[2, 1]} {w2c_pred[2, 2]}\n") # R
+
+        # Intrinsic: K (focal length and principal point)
+        # Note: 這裡的 K 被 scale 到 render_h, render_w 的大小（utils.io.scale_K）
+        fx, fy, cx, cy = sample['K'][0, 0], sample['K'][1, 1], sample['K'][0, 2], sample['K'][1, 2]
+        f.write(f"{fx * sample['src_W'] / render_w / max(sample['src_W'], sample['src_H'])} ")
+        f.write(f"0 0 1 {cx / render_w} {cy / render_h}\n")
+
+    # {stem}.png -> warped image
+    original_img = PILImage.open(sample['img_path']).convert('RGB')
+    img_path = out_dir_path / f"{stem}.png"
+    original_img.save(img_path)
+    # original_img = PILImage.open(sample['img_path']).convert('RGB')
+    # lod_history = vis_data['history'][-1]  # 最後一個 LoD 的結果
+    # H_mat = np.linalg.inv(lod_history.get('H_mat'))
+    # if H_mat is not None:
+    #             warp_B = cv2.warpPerspective(img_B_rgb, H_mat, (target_w, target_h))
+    #             alpha = 0.5
+    #             overlay = cv2.addWeighted(img_A_rgb, alpha, warp_B, 1 - alpha, 0)
+    #             axes[1, 1].imshow(overlay)
+    #             axes[1, 1].set_title('Warped B overlay on A')
+    #         else:
+    #             axes[1, 1].imshow(img_B_rgb)
+    #             axes[1, 1].set_title('No Homography')
 
 def compute_sobel_edges(img_tensor: torch.Tensor) -> torch.Tensor:
     """Compute Sobel edge magnitude from a (C, H, W) float tensor."""
@@ -870,6 +906,9 @@ def main():
     print(f"Pipeline config: {cfg.name}  (profile={cfg.profile})")
     print(f"Output directory: {args.out}")
 
+    with open(os.path.join(args.out, 'execution_args.txt'), 'w+') as f:
+        f.write(' '.join(sys.argv) + '\n')
+
     # ── Dataset ──────────────────────────────────────────────────────────
     fname_list = [args.img_name] if args.img_name else None
     if args.dataset == 'uavd4l':
@@ -1004,6 +1043,7 @@ def main():
         
         if args.vis:
             _generate_vis_plot(sample, vis_data, args.out, target_h, target_w, args.uav_mode)
+        _output_camera_parameter_and_warped_image(sample, vis_data, w2c_pred, args.out, target_h, target_w)
 
         # Prediction error
         pred_te, pred_re = (
