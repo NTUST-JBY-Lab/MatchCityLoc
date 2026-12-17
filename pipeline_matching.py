@@ -315,6 +315,42 @@ def scale_K_matrix(K: np.ndarray, src_hw: tuple, dst_hw: tuple) -> np.ndarray:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Frame status
+# ─────────────────────────────────────────────────────────────────────────────
+
+# When no iteration yields a pose, estimate_pose() returns the initial pose. If that
+# pose is the GT, the frame would score a zero error, so every frame gets a status.
+STATUS_LOCALIZED = 'localized'
+STATUS_NO_LOD = 'no_lod'                              # not evaluable
+STATUS_INSUFFICIENT = 'insufficient_matches'          # failure
+STATUS_DIVERGED = 'diverged'                          # failure
+
+STATUS_LABELS = {
+    STATUS_LOCALIZED:    'pose estimated',
+    STATUS_NO_LOD:       'no LoD in view (excluded)',
+    STATUS_INSUFFICIENT: 'failed: insufficient matches',
+    STATUS_DIVERGED:     'failed: pose diverged',
+}
+
+
+def classify_frame(n_poses: int, stop_reason: str | None, lod_coverage: float) -> str:
+    """
+    n_poses      : number of iterations whose pose was accepted.
+    stop_reason  : why the last iteration gave no pose (None if it gave one).
+    lod_coverage : fraction of pixels showing the LoD, seen from the GT pose if known.
+                   Using the GT keeps a bad prior that looks away from the model
+                   counted as a failure instead of being excluded.
+    """
+    if lod_coverage <= 0:
+        return STATUS_NO_LOD
+    if n_poses > 0:
+        return STATUS_LOCALIZED
+    if stop_reason == 'diverged':
+        return STATUS_DIVERGED
+    return STATUS_INSUFFICIENT
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Pipeline class
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -400,12 +436,16 @@ class FastLocalizationPipeline:
         lod_mode: str = 'normal',
         num_iterations: int = 1,
         vis: bool = False,
-    ) -> tuple[np.ndarray, dict, dict]:
+    ) -> tuple[np.ndarray, list, dict, dict, dict]:
         """
         Returns
         -------
-        w2c_best : (4,4) ndarray   Best refined world-to-camera pose.
-        timings  : dict            Sub-step timing info (seconds).
+        w2c_best     : (4,4) ndarray   Best refined world-to-camera pose. Equals the
+                                       initial pose when no iteration gave a pose.
+        iter_history : list            Accepted pose of each iteration.
+        timings      : dict            Sub-step timing info (seconds).
+        vis_data     : dict            Images and metrics for visualisation.
+        outcome      : dict            Frame status and why the loop stopped.
         """
         torch.cuda.empty_cache()
         target_h, target_w = self.target_hw
@@ -500,8 +540,12 @@ class FastLocalizationPipeline:
         t_render_total += time.time() - t_prep
         
         iter_history = []
+        lod_coverage = 0.0   # fraction of pixels showing the LoD from the initial pose
+        stop_reason = None   # why the last iteration gave no pose
+        divergence = {}
 
         for _iter in range(num_iterations):
+            stop_reason = None
 
             # ── Render LoD from current pose ────────────────────────────
             t1 = time.time()
@@ -512,6 +556,8 @@ class FastLocalizationPipeline:
                 rend_d_t, rend_n_t = renderer.render_depth_normals_batch(w2c_t)
             rend_n = rend_n_t[0].cpu().numpy()
             rend_d = rend_d_t[0].cpu().numpy()
+            if _iter == 0:
+                lod_coverage = float((rend_d > 0).mean())
 
             # Build reference image
             if lod_mode == 'depth':
@@ -629,11 +675,13 @@ class FastLocalizationPipeline:
             # ── PnP ───────────────────────────────────────────────────
             t3 = time.time()
             if len(pts_A_np) < 10:
+                stop_reason = 'too_few_matches' if (rend_d > 0).any() else 'no_lod_in_view'
                 t_pnp_total += time.time() - t3
                 break
 
             H_mat, mask = cv2.findHomography(pts_B_np, pts_A_np, cv2.USAC_MAGSAC, 8.0, 0.9999)
             if mask is None:
+                stop_reason = 'no_homography'
                 t_pnp_total += time.time() - t3
                 break
             mask = mask.flatten().astype(bool)
@@ -647,6 +695,7 @@ class FastLocalizationPipeline:
                 vis_data['history'][-1]['H_mat'] = H_mat.copy()
 
             if len(inlier_A) < 10:
+                stop_reason = 'too_few_homography_inliers'
                 t_pnp_total += time.time() - t3
                 break
 
@@ -673,6 +722,7 @@ class FastLocalizationPipeline:
             pts_2d = np.array(pts_2d, dtype=np.float32)
 
             if len(pts_3d) < 6:
+                stop_reason = 'too_few_3d_points'
                 t_pnp_total += time.time() - t3
                 break
 
@@ -697,6 +747,8 @@ class FastLocalizationPipeline:
 
                 # Divergence guard
                 if div_t > 45.0 or div_r > 25.0:
+                    stop_reason = 'diverged'
+                    divergence = {'diverged_t_m': float(div_t), 'diverged_r_deg': float(div_r)}
                     t_pnp_total += time.time() - t3
                     break
 
@@ -711,6 +763,8 @@ class FastLocalizationPipeline:
                     'pnp_inliers': num_inliers,
                     'edge_align': edge_align
                 })
+            else:
+                stop_reason = 'no_pnp_solution'
 
             t_pnp_total += time.time() - t3
 
@@ -730,10 +784,12 @@ class FastLocalizationPipeline:
             f"Match:{t_match_total:.2f}s  PnP:{t_pnp_total:.2f}s  "
             f"Total:{t_total:.2f}s"
         )
-        if vis and 'w2c_gt' in sample:
+        if sample.get('w2c_gt') is not None:
             w2c_t_gt = torch.tensor(np.asarray(sample['w2c_gt'], dtype=np.float32), device=renderer.dev).unsqueeze(0)
             with torch.no_grad():
                 rend_d_gt_t, rend_n_gt_t = renderer.render_depth_normals_batch(w2c_t_gt)
+            lod_coverage = float((rend_d_gt_t[0] > 0).float().mean())
+        if vis and sample.get('w2c_gt') is not None:
             if lod_mode == 'depth':
                 rend_d_gt = rend_d_gt_t[0].cpu().numpy()
                 rend_d_valid = rend_d_gt[rend_d_gt > 0]
@@ -748,7 +804,13 @@ class FastLocalizationPipeline:
                 img_gt_rgb = normal_to_rgb(rend_n_gt_t[0].cpu().numpy())
             vis_data['img_gt_rgb'] = img_gt_rgb
 
-        return best_w2c, iter_history, timings, vis_data
+        outcome = {
+            'status': classify_frame(len(iter_history), stop_reason, lod_coverage),
+            'stop_reason': stop_reason,
+            'lod_coverage': lod_coverage,
+            **divergence,
+        }
+        return best_w2c, iter_history, timings, vis_data, outcome
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -776,6 +838,41 @@ def _save_metrics_json(all_metrics: list[dict], out_dir: str) -> None:
     print(f"Saved per-frame metrics → {path}")
 
 
+def _print_status_summary(all_metrics: list[dict]) -> None:
+    """Frame counts per status, and final errors without the initial-pose fallback."""
+    n = len(all_metrics)
+    statuses = [m.get('status', STATUS_LOCALIZED) for m in all_metrics]
+    print("\n  Frame status:")
+    for status, label in STATUS_LABELS.items():
+        count = statuses.count(status)
+        print(f"    {label:<32} {count:5d}  ({100.0 * count / n:3.0f}%)")
+
+    evaluable = [m for m, s in zip(all_metrics, statuses) if s != STATUS_NO_LOD]
+    localized = [m for m, s in zip(all_metrics, statuses) if s == STATUS_LOCALIZED]
+    if not evaluable:
+        print("  No frame has the LoD in view, so there is nothing to evaluate.")
+        return
+    print(f"  Success rate: {len(localized)}/{len(evaluable)} evaluable frames "
+          f"({100.0 * len(localized) / len(evaluable):.0f}%)")
+
+    def errors(key):
+        ok = [m.get(key) for m in localized]
+        return ok, ok + [float('inf')] * (len(evaluable) - len(localized))
+
+    (te_ok, te_all), (re_ok, re_all) = (
+        errors('pnp_best_overall_t_err'), errors('pnp_best_overall_r_err'))
+    if not _safe_metrics(te_ok):
+        return  # no GT, or no frame localized
+    print("\n  Final result without fallback (a failed frame counts as infinite error):")
+    for name, tes, res in (
+        (f'Evaluable ({len(evaluable)})', te_all, re_all),
+        (f'Pose estimated ({len(localized)})', te_ok, re_ok),
+    ):
+        recalls = ' '.join(f"{_recall_pct(tes, t):5.0f}%" for t in (1.0, 2.0, 3.0, 5.0))
+        print(f"  {name:<24} {np.median(_safe_metrics(tes)):7.2f} "
+              f"{np.median(_safe_metrics(res)):7.2f} {recalls}")
+
+
 def _print_matching_summary(all_metrics: list[dict], num_iterations: int) -> None:
     """Summary table: GPS baseline vs. Matching result, recall @ 1/2/3/5 m."""
     if not all_metrics:
@@ -789,7 +886,8 @@ def _print_matching_summary(all_metrics: list[dict], num_iterations: int) -> Non
     
     stages.append(('Strategy: Max Inliers', 'strategy_max_inliers_te', 'strategy_max_inliers_re'))
     stages.append(('Strategy: Max Edge', 'strategy_max_edge_te', 'strategy_max_edge_re'))
-    stages.append(('Matching (Final)',    'pnp_best_overall_t_err',  'pnp_best_overall_r_err'))
+    # Includes frames that fell back to the initial pose; see the status table below.
+    stages.append(('Final (with fallback)', 'pnp_best_overall_t_err', 'pnp_best_overall_r_err'))
 
     n = len(all_metrics)
     print(f"\n{'=' * 82}")
@@ -818,11 +916,17 @@ def _print_matching_summary(all_metrics: list[dict], num_iterations: int) -> Non
             f"{r1:5.0f}% {r2:5.0f}% {r3:5.0f}% {r5:5.0f}%"
         )
 
+    _print_status_summary(all_metrics)
+
     # Per-frame breakdown
     if n > 1:
         print(f"\n  Per-frame final TE / RE  (m / °):")
         for m in all_metrics:
             stem = os.path.splitext(m.get('frame', '?'))[0]
+            status = m.get('status', STATUS_LOCALIZED)
+            if status != STATUS_LOCALIZED:
+                print(f"    {stem:<40} {STATUS_LABELS[status]}  [{m.get('stop_reason')}]")
+                continue
             te = m.get('pnp_best_overall_t_err', float('nan'))
             re = m.get('pnp_best_overall_r_err', float('nan'))
             gps_te = m.get('gps_prior_t_err', float('nan'))
@@ -1033,7 +1137,7 @@ def main():
             cv2.setRNGSeed(seed)
 
         # Run matching pipeline
-        w2c_pred, iter_history, timings, vis_data = pipeline.estimate_pose(
+        w2c_pred, iter_history, timings, vis_data, outcome = pipeline.estimate_pose(
             sample, lod_full, K,
             uav_mode=args.uav_mode,
             lod_mode=args.lod_mode,
@@ -1051,9 +1155,15 @@ def main():
             if gt_pose is not None
             else (float('nan'), float('nan'))
         )
-        tqdm.write(f"  Prediction: t={pred_te:.2f}m  R={pred_re:.2f}°")
+        localized = outcome['status'] == STATUS_LOCALIZED
+        if localized:
+            tqdm.write(f"  Prediction: t={pred_te:.2f}m  R={pred_re:.2f}°")
+        else:
+            tqdm.write(f"  Prediction: not scored — {STATUS_LABELS[outcome['status']]} "
+                       f"[{outcome['stop_reason']}]")
 
-        frame_pbar.set_postfix(TE=f"{pred_te:.1f}m", t=f"{timings['total']:.2f}s")
+        frame_pbar.set_postfix(TE=f"{pred_te:.1f}m" if localized else outcome['status'],
+                               t=f"{timings['total']:.2f}s")
 
         metrics = {
             'frame':                   img_name,
@@ -1067,6 +1177,7 @@ def main():
             't_match':                 timings['match'],
             't_pnp':                   timings['pnp'],
             't_total':                 timings['total'],
+            **outcome,
         }
         if args.query_seed is not None:
             metrics['query_seed'] = seed

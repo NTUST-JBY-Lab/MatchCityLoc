@@ -103,7 +103,7 @@ moge:
   mode: sam3_moge2
   ckpt: checkpoints/moge2/best.ckpt
   sam3_ckpt: checkpoints/sam3/sam3_building.pt
-  moge_vits_model: Ruicheng/moge-2-vits-normal
+  moge_vits_model: microsoft/moge-2-vits-normal
   enc_res: 640
 
 mesh:
